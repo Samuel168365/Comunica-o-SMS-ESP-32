@@ -35,19 +35,19 @@ const unsigned long intervaloCheckTelegram = 3000;
 long lastUpdateId = 0;
 
 // ==================== Fila de mensagens (nao perde nada sem WiFi) ====================
-const int TAMANHO_FILA = 30;               // quantas mensagens guarda enquanto offline
+const int TAMANHO_FILA = 30;
 String filaMensagens[TAMANHO_FILA];
 int filaInicio = 0;
 int filaQtd = 0;
 
 unsigned long ultimoEnvioFila = 0;
-const unsigned long intervaloEnvioFila = 1000;   // 1 msg por segundo (limite do Telegram)
-const unsigned long esperaAposFalha = 5000;      // espera 5s se o envio falhar
+const unsigned long intervaloEnvioFila = 1000;
+const unsigned long esperaAposFalha = 5000;
 unsigned long intervaloFilaAtual = 1000;
 
 // ==================== Relatório diário em horário fixo ====================
-const int HORA_RELATORIO = 8;      // 0-23
-const int MINUTO_RELATORIO = 0;    // 0-59
+const int HORA_RELATORIO = 8;
+const int MINUTO_RELATORIO = 0;
 
 const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = -3 * 3600;
@@ -58,15 +58,23 @@ bool horaSincronizada = false;
 
 unsigned long tempoLigadoAcumuladoMs = 0;
 
-// ==================== Reconexão automática de Wi-Fi ====================
+// ==================== Reconexão automática de Wi-Fi (anti-spam) ====================
 unsigned long ultimaTentativaReconexao = 0;
-const unsigned long intervaloReconexaoWifi = 10000; // tenta a cada 10s se cair
+const unsigned long intervaloReconexaoWifi = 30000;          // reconnect suave a cada 30s
+const unsigned long intervaloReinicioWifi = 5UL * 60000UL;   // reinicio completo a cada 5 min de queda
+unsigned long ultimoReinicioWifi = 0;
+
 bool wifiEstavaFora = false;
 unsigned long inicioQuedaWifi = 0;
 
+// So avisa no Telegram se a queda durar pelo menos isso.
+// Quedas menores aparecem so no Serial e no contador do relatorio.
+const unsigned long limiarQuedaWifiMs = 120000;  // 2 minutos
+int quedasWifiDesdeRelatorio = 0;
+
 // ==================== Ressincronização periódica do NTP ====================
 unsigned long ultimoResyncNTP = 0;
-const unsigned long intervaloResyncNTP = 6UL * 60UL * 60UL * 1000UL; // 6 horas
+const unsigned long intervaloResyncNTP = 6UL * 60UL * 60UL * 1000UL;
 
 // ==================== Protótipos ====================
 void enviarMensagemTelegram(String mensagem);
@@ -96,10 +104,13 @@ void setup() {
 
   Serial.println("Sistema iniciado com filtro de estabilidade");
 
-  // Tenta conectar por ate 20s; se nao conseguir, segue monitorando
-  // as entradas e a reconexao automatica cuida do resto.
+  // Configuracoes para WiFi mais estavel
   WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
   WiFi.begin(ssid, password);
+
   Serial.print("Conectando ao WiFi");
   unsigned long inicioConexao = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - inicioConexao < 20000) {
@@ -131,10 +142,10 @@ void setup() {
     wifiEstavaFora = true;
     inicioQuedaWifi = millis();
     ultimaTentativaReconexao = millis();
+    ultimoReinicioWifi = millis();
   }
   ultimoResyncNTP = millis();
 
-  // Aviso de reinicialização com motivo (entra na fila)
   enviarMensagemTelegram("Sistema reiniciado.\nMotivo: " + obterMotivoReset());
 }
 
@@ -187,7 +198,6 @@ void loop() {
         enviarMensagemTelegram(mensagemTempo);
       }
 
-      // Envio de estado (vai para a fila, nunca e descartado)
       enviarMensagemTelegram(estado);
 
       ultimoCodigoConfirmado = codigoAtual;
@@ -195,39 +205,62 @@ void loop() {
   }
 }
 
-// ==================== Reconexão automática de Wi-Fi ====================
-// Quando a conexao volta, envia "WiFi reconectado" e logo depois o estado atual.
+// ==================== Reconexão automática de Wi-Fi (anti-spam) ====================
+// - Quedas curtas (< limiarQuedaWifiMs) NAO geram mensagem no Telegram.
+// - Para quedas longas, envia UMA mensagem na reconexao + estado atual.
+// - Nao envia "WiFi caiu" (so teria utilidade depois de reconectar de qualquer forma).
 void verificarConexaoWifi() {
   if (WiFi.status() == WL_CONNECTED) {
     if (wifiEstavaFora) {
       wifiEstavaFora = false;
+      quedasWifiDesdeRelatorio++;
 
-      unsigned long minutosFora = (millis() - inicioQuedaWifi) / 60000;
-      Serial.println("WiFi reconectado.");
+      unsigned long duracaoMs = millis() - inicioQuedaWifi;
+      unsigned long segundosFora = duracaoMs / 1000;
+      Serial.printf("WiFi reconectado apos %lu s.\n", segundosFora);
 
-      enviarMensagemTelegram("WiFi reconectado (ficou cerca de " +
-                             String(minutosFora) + " min sem conexao).");
+      if (duracaoMs >= limiarQuedaWifiMs) {
+        unsigned long min = segundosFora / 60;
+        unsigned long seg = segundosFora % 60;
+        enviarMensagemTelegram("WiFi reconectado (ficou " + String(min) + " min " +
+                               String(seg) + " s sem conexao).");
 
-      if (ultimoCodigoConfirmado >= 0) {
-        enviarMensagemTelegram("Estado atual: " + tabelaGerador(ultimoCodigoConfirmado));
+        if (ultimoCodigoConfirmado >= 0) {
+          enviarMensagemTelegram("Estado atual: " + tabelaGerador(ultimoCodigoConfirmado));
+        }
       }
     }
     return;
   }
 
+  // Sem WiFi
   if (!wifiEstavaFora) {
     wifiEstavaFora = true;
     inicioQuedaWifi = millis();
-    Serial.println("WiFi caiu! Vai tentar reconectar automaticamente.");
-    // Fica na fila e sera enviada quando a conexao voltar, com o horario da queda
-    enviarMensagemTelegram("WiFi caiu. As mensagens deste periodo serao enviadas quando a conexao voltar.");
+    ultimaTentativaReconexao = millis();
+    ultimoReinicioWifi = millis();
+    Serial.println("WiFi caiu (so avisa no Telegram se passar de 2 min).");
   }
 
+  // Reinicio completo do WiFi apenas em quedas longas
+  if (millis() - ultimoReinicioWifi > intervaloReinicioWifi) {
+    ultimoReinicioWifi = millis();
+    ultimaTentativaReconexao = millis();
+    Serial.println("Queda longa: reiniciando WiFi por completo...");
+    WiFi.disconnect(true);
+    delay(100);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.setSleep(false);
+    WiFi.begin(ssid, password);
+    return;
+  }
+
+  // Reconnect suave (sem disconnect) para nao atrapalhar o auto-reconnect
   if (millis() - ultimaTentativaReconexao > intervaloReconexaoWifi) {
     ultimaTentativaReconexao = millis();
     Serial.println("Tentando reconectar ao WiFi...");
-    WiFi.disconnect();
-    WiFi.begin(ssid, password);
+    WiFi.reconnect();
   }
 }
 
@@ -267,7 +300,6 @@ String obterMotivoReset() {
 }
 
 // ==================== Relatório diário automático ====================
-// Gera o relatorio mesmo sem WiFi; ele fica na fila e sai quando conectar.
 void verificarRelatorioDiario() {
   struct tm timeinfo;
   if (!getLocalTime(&timeinfo, 10)) return;
@@ -303,11 +335,13 @@ void enviarRelatorioDiario() {
   if (horas > 0) msg += String(horas) + "h ";
   msg += String(minutos) + "min\n";
   msg += "Sinal WiFi: " + String(WiFi.RSSI()) + " dBm\n";
+  msg += "Quedas de WiFi desde o ultimo relatorio: " + String(quedasWifiDesdeRelatorio) + "\n";
   msg += "Memoria livre: " + String(ESP.getFreeHeap()) + " bytes";
 
   enviarMensagemTelegram(msg);
 
   tempoLigadoAcumuladoMs = 0;
+  quedasWifiDesdeRelatorio = 0;
   if (geradorLigado) tempoInicio = millis();
 }
 
@@ -347,7 +381,6 @@ void verificarComandosTelegram() {
 
       if (!obj["message"]["text"]) continue;
 
-      // So aceita comandos do seu chat
       long long chatRemetente = obj["message"]["chat"]["id"].as<long long>();
       if (chatRemetente != chatPermitido) continue;
 
@@ -375,8 +408,6 @@ void verificarComandosTelegram() {
 }
 
 // ==================== Envio Telegram (via fila) ====================
-// Toda mensagem entra na fila com o horario do evento.
-// Se nao tiver WiFi, ela espera e e enviada quando a conexao voltar.
 void enviarMensagemTelegram(String mensagem) {
   String hora = horaAtualTexto();
   if (hora.length() > 0) {
@@ -384,7 +415,6 @@ void enviarMensagemTelegram(String mensagem) {
   }
 
   if (filaQtd == TAMANHO_FILA) {
-    // Fila cheia: descarta a mais antiga para caber a nova
     Serial.println("Fila cheia, descartando mensagem mais antiga.");
     filaMensagens[filaInicio] = "";
     filaInicio = (filaInicio + 1) % TAMANHO_FILA;
@@ -396,7 +426,6 @@ void enviarMensagemTelegram(String mensagem) {
   filaQtd++;
 }
 
-// Envia uma mensagem da fila por vez, na ordem em que aconteceram
 void processarFilaTelegram() {
   if (filaQtd == 0) return;
   if (WiFi.status() != WL_CONNECTED) return;
@@ -406,7 +435,6 @@ void processarFilaTelegram() {
 
   int codigo = postTelegram(filaMensagens[filaInicio]);
 
-  // 200 = enviado. Erros 4xx (exceto 429) nao adiantam repetir, entao descarta.
   bool remover = (codigo == 200) ||
                  (codigo >= 400 && codigo < 500 && codigo != 429);
 
@@ -446,7 +474,6 @@ String horaAtualTexto() {
   return String(buf);
 }
 
-// Codifica a mensagem para nao quebrar com quebras de linha, &, acentos etc.
 String urlEncode(const String& texto) {
   const char* hex = "0123456789ABCDEF";
   String saida;
@@ -464,19 +491,20 @@ String urlEncode(const String& texto) {
   return saida;
 }
 
-// ==================== Tabela lógica ORIGINAL COMPLETA ====================
+// ==================== Tabela lógica (conforme imagem) ====================
+// Bits: entrada1 entrada2 entrada3 entrada4
 String tabelaGerador(int codigo) {
 
-  switch(codigo) {
+  switch (codigo) {
 
     case 0b0000: return "Gerador desligado - QTA posicao 0";
     case 0b0001: return "Gerador desligado - QTA posicao II";
     case 0b0010: return "Gerador desligado - QTA posicao I";
     case 0b0011: return "Nao aplicado";
 
-    case 0b0100: return "Gerador em falha - QTA posicao 0";
-    case 0b0101: return "Gerador em falha - QTA posicao II";
-    case 0b0110: return "Gerador em falha - QTA posicao I";
+    case 0b0100: return "Gerador desligado, em alerta ou alarme - QTA posicao 0";
+    case 0b0101: return "Gerador desligado, em alerta ou alarme - QTA posicao II";
+    case 0b0110: return "Gerador desligado, em alerta ou alarme - QTA posicao I";
     case 0b0111: return "Nao aplicado";
 
     case 0b1000: return "Gerador ligado - QTA posicao 0";
@@ -484,9 +512,9 @@ String tabelaGerador(int codigo) {
     case 0b1010: return "Gerador ligado - QTA posicao I";
     case 0b1011: return "Nao aplicado";
 
-    case 0b1100: return "Gerador em alerta ou alarme - QTA posicao 0";
-    case 0b1101: return "Gerador em alerta ou alarme - QTA posicao II";
-    case 0b1110: return "Gerador em alerta ou alarme - QTA posicao I";
+    case 0b1100: return "Gerador ligado, em alerta - QTA posicao 0";
+    case 0b1101: return "Gerador ligado, em alerta - QTA posicao II";
+    case 0b1110: return "Gerador ligado, em alerta - QTA posicao I";
     case 0b1111: return "Nao aplicado";
 
     default: return "Estado desconhecido";
