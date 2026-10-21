@@ -29,6 +29,11 @@ const unsigned long tempoEstabilizacao = 300;
 bool geradorLigado = false;
 unsigned long tempoInicio = 0;
 
+// So avisa "Gerador ficou ligado por..." se o tempo for pelo menos isso.
+// Tempos menores (oscilacao da entrada 1) aparecem so no Serial,
+// mas continuam somando no relatorio diario.
+const unsigned long tempoMinimoAvisoLigadoMs = 60000;  // 1 minuto
+
 // ==================== Controle Telegram ====================
 unsigned long ultimoCheckTelegram = 0;
 const unsigned long intervaloCheckTelegram = 3000;
@@ -185,17 +190,25 @@ void loop() {
         geradorLigado = false;
 
         unsigned long tempoLigadoMs = millis() - tempoInicio;
+
+        // Sempre soma no acumulado do relatorio diario
         tempoLigadoAcumuladoMs += tempoLigadoMs;
 
-        unsigned long totalMinutos = tempoLigadoMs / 60000;
-        unsigned long horas = totalMinutos / 60;
-        unsigned long minutos = totalMinutos % 60;
+        // So avisa no Telegram se ficou ligado por tempo suficiente
+        if (tempoLigadoMs >= tempoMinimoAvisoLigadoMs) {
+          unsigned long totalMinutos = tempoLigadoMs / 60000;
+          unsigned long horas = totalMinutos / 60;
+          unsigned long minutos = totalMinutos % 60;
 
-        String mensagemTempo = "Gerador ficou ligado por ";
-        if (horas > 0) mensagemTempo += String(horas) + " h ";
-        mensagemTempo += String(minutos) + " min";
+          String mensagemTempo = "Gerador ficou ligado por ";
+          if (horas > 0) mensagemTempo += String(horas) + " h ";
+          mensagemTempo += String(minutos) + " min";
 
-        enviarMensagemTelegram(mensagemTempo);
+          enviarMensagemTelegram(mensagemTempo);
+        } else {
+          Serial.printf("Gerador ligado por apenas %lu s, aviso de tempo ignorado.\n",
+                        tempoLigadoMs / 1000);
+        }
       }
 
       enviarMensagemTelegram(estado);
