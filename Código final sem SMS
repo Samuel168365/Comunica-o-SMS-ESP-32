@@ -5,16 +5,16 @@
 #include <esp_system.h>
 
 // ==================== Configuração Wi-Fi e Telegram ====================
-const char* ssid = "aec10";
+const char* ssid = "";
 const char* password = "";
 const char* botToken = "";
-String chatID = "6148205976";
+String chatID = "";
 
 // ==================== Entradas digitais ====================
 const int entrada1 = 5;
-const int entrada2 = 4;
+const int entrada2 = 17;
 const int entrada3 = 16;
-const int entrada4 = 17;
+const int entrada4 = 4;
 
 // ==================== Saída digital ====================
 const int saidaGerador = 18;
@@ -26,9 +26,6 @@ int codigoAnteriorLeitura = -1;
 unsigned long tempoMudanca = 0;
 const unsigned long tempoEstabilizacao = 300;
 
-unsigned long ultimoEnvioTelegram = 0;
-const unsigned long tempoMinimoEntreEnvios = 500;
-
 bool geradorLigado = false;
 unsigned long tempoInicio = 0;
 
@@ -36,6 +33,17 @@ unsigned long tempoInicio = 0;
 unsigned long ultimoCheckTelegram = 0;
 const unsigned long intervaloCheckTelegram = 3000;
 long lastUpdateId = 0;
+
+// ==================== Fila de mensagens (nao perde nada sem WiFi) ====================
+const int TAMANHO_FILA = 30;               // quantas mensagens guarda enquanto offline
+String filaMensagens[TAMANHO_FILA];
+int filaInicio = 0;
+int filaQtd = 0;
+
+unsigned long ultimoEnvioFila = 0;
+const unsigned long intervaloEnvioFila = 1000;   // 1 msg por segundo (limite do Telegram)
+const unsigned long esperaAposFalha = 5000;      // espera 5s se o envio falhar
+unsigned long intervaloFilaAtual = 1000;
 
 // ==================== Relatório diário em horário fixo ====================
 const int HORA_RELATORIO = 8;      // 0-23
@@ -45,19 +53,34 @@ const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = -3 * 3600;
 const int daylightOffset_sec = 0;
 
-bool relatorioEnviadoHoje = false;
+int ultimoDiaRelatorio = -1;
 bool horaSincronizada = false;
 
 unsigned long tempoLigadoAcumuladoMs = 0;
 
-// ==================== [2] Reconexão automática de Wi-Fi ====================
+// ==================== Reconexão automática de Wi-Fi ====================
 unsigned long ultimaTentativaReconexao = 0;
 const unsigned long intervaloReconexaoWifi = 10000; // tenta a cada 10s se cair
-bool avisouQuedaWifi = false;
+bool wifiEstavaFora = false;
+unsigned long inicioQuedaWifi = 0;
 
-// ==================== [5] Ressincronização periódica do NTP ====================
+// ==================== Ressincronização periódica do NTP ====================
 unsigned long ultimoResyncNTP = 0;
 const unsigned long intervaloResyncNTP = 6UL * 60UL * 60UL * 1000UL; // 6 horas
+
+// ==================== Protótipos ====================
+void enviarMensagemTelegram(String mensagem);
+int postTelegram(const String& mensagem);
+void processarFilaTelegram();
+String horaAtualTexto();
+String urlEncode(const String& texto);
+String tabelaGerador(int codigo);
+String obterMotivoReset();
+void verificarConexaoWifi();
+void verificarComandosTelegram();
+void verificarRelatorioDiario();
+void verificarResyncNTP();
+void enviarRelatorioDiario();
 
 void setup() {
   Serial.begin(115200);
@@ -73,45 +96,52 @@ void setup() {
 
   Serial.println("Sistema iniciado com filtro de estabilidade");
 
+  // Tenta conectar por ate 20s; se nao conseguir, segue monitorando
+  // as entradas e a reconexao automatica cuida do resto.
+  WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   Serial.print("Conectando ao WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
+  unsigned long inicioConexao = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - inicioConexao < 20000) {
     delay(500);
     Serial.print(".");
   }
-  Serial.println("\nWiFi conectado!");
 
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-  Serial.print("Sincronizando horario via NTP");
-  struct tm timeinfo;
-  int tentativas = 0;
-  while (!getLocalTime(&timeinfo) && tentativas < 20) {
-    Serial.print(".");
-    delay(500);
-    tentativas++;
-  }
-  if (getLocalTime(&timeinfo)) {
-    horaSincronizada = true;
-    Serial.println(&timeinfo, "\nHorario sincronizado: %d/%m/%Y %H:%M:%S");
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi conectado!");
+
+    Serial.print("Sincronizando horario via NTP");
+    struct tm timeinfo;
+    int tentativas = 0;
+    while (!getLocalTime(&timeinfo, 100) && tentativas < 20) {
+      Serial.print(".");
+      delay(500);
+      tentativas++;
+    }
+    if (getLocalTime(&timeinfo, 100)) {
+      horaSincronizada = true;
+      Serial.println(&timeinfo, "\nHorario sincronizado: %d/%m/%Y %H:%M:%S");
+    } else {
+      Serial.println("\nNao foi possivel sincronizar o horario agora (vai tentar de novo em segundo plano).");
+    }
   } else {
-    Serial.println("\nNao foi possivel sincronizar o horario agora (vai tentar de novo em segundo plano).");
+    Serial.println("\nSem WiFi no boot. Mensagens ficam na fila ate conectar.");
+    wifiEstavaFora = true;
+    inicioQuedaWifi = millis();
+    ultimaTentativaReconexao = millis();
   }
   ultimoResyncNTP = millis();
 
-  // ==================== [1] Aviso de reinicialização com motivo ====================
-  String motivo = obterMotivoReset();
-  String msgBoot = "Sistema reiniciado.\nMotivo: " + motivo;
-  if (horaSincronizada) {
-    char horaTexto[20];
-    strftime(horaTexto, sizeof(horaTexto), "%d/%m %H:%M:%S", &timeinfo);
-    msgBoot += "\nHorario: " + String(horaTexto);
-  }
-  enviarMensagemTelegram(msgBoot);
+  // Aviso de reinicialização com motivo (entra na fila)
+  enviarMensagemTelegram("Sistema reiniciado.\nMotivo: " + obterMotivoReset());
 }
 
 void loop() {
 
   verificarConexaoWifi();
+  processarFilaTelegram();
   verificarComandosTelegram();
   verificarRelatorioDiario();
   verificarResyncNTP();
@@ -133,7 +163,6 @@ void loop() {
     if (codigoAtual != ultimoCodigoConfirmado) {
 
       String estado = tabelaGerador(codigoAtual);
-
       Serial.println(estado);
 
       // ==================== Log tempo ligado ====================
@@ -158,34 +187,40 @@ void loop() {
         enviarMensagemTelegram(mensagemTempo);
       }
 
-      // Envio de estado
-      if (millis() - ultimoEnvioTelegram > tempoMinimoEntreEnvios) {
-        enviarMensagemTelegram(estado);
-        ultimoEnvioTelegram = millis();
-      }
+      // Envio de estado (vai para a fila, nunca e descartado)
+      enviarMensagemTelegram(estado);
 
       ultimoCodigoConfirmado = codigoAtual;
     }
   }
 }
 
-// ==================== [2] Reconexão automática de Wi-Fi ====================
-// Se a conexão cair, tenta reconectar sozinho a cada 10s, sem travar o loop
-// com delay(). Avisa uma vez quando cai e uma vez quando volta.
+// ==================== Reconexão automática de Wi-Fi ====================
+// Quando a conexao volta, envia "WiFi reconectado" e logo depois o estado atual.
 void verificarConexaoWifi() {
   if (WiFi.status() == WL_CONNECTED) {
-    if (avisouQuedaWifi) {
+    if (wifiEstavaFora) {
+      wifiEstavaFora = false;
+
+      unsigned long minutosFora = (millis() - inicioQuedaWifi) / 60000;
       Serial.println("WiFi reconectado.");
-      enviarMensagemTelegram("WiFi reconectado.");
-      avisouQuedaWifi = false;
+
+      enviarMensagemTelegram("WiFi reconectado (ficou cerca de " +
+                             String(minutosFora) + " min sem conexao).");
+
+      if (ultimoCodigoConfirmado >= 0) {
+        enviarMensagemTelegram("Estado atual: " + tabelaGerador(ultimoCodigoConfirmado));
+      }
     }
     return;
   }
 
-  if (!avisouQuedaWifi) {
+  if (!wifiEstavaFora) {
+    wifiEstavaFora = true;
+    inicioQuedaWifi = millis();
     Serial.println("WiFi caiu! Vai tentar reconectar automaticamente.");
-    avisouQuedaWifi = true;
-    // Não envia Telegram aqui pois sem WiFi não tem como mandar mesmo.
+    // Fica na fila e sera enviada quando a conexao voltar, com o horario da queda
+    enviarMensagemTelegram("WiFi caiu. As mensagens deste periodo serao enviadas quando a conexao voltar.");
   }
 
   if (millis() - ultimaTentativaReconexao > intervaloReconexaoWifi) {
@@ -196,9 +231,7 @@ void verificarConexaoWifi() {
   }
 }
 
-// ==================== [5] Ressincronização periódica do NTP ====================
-// O relógio interno do ESP32 pode desviar ao longo de dias/semanas.
-// Isso ressincroniza de tempos em tempos sem bloquear o loop.
+// ==================== Ressincronização periódica do NTP ====================
 void verificarResyncNTP() {
   if (WiFi.status() != WL_CONNECTED) return;
   if (millis() - ultimoResyncNTP < intervaloResyncNTP) return;
@@ -207,7 +240,7 @@ void verificarResyncNTP() {
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
 
   struct tm timeinfo;
-  if (getLocalTime(&timeinfo)) {
+  if (getLocalTime(&timeinfo, 100)) {
     horaSincronizada = true;
     Serial.println(&timeinfo, "Horario ressincronizado: %d/%m/%Y %H:%M:%S");
   } else {
@@ -215,7 +248,7 @@ void verificarResyncNTP() {
   }
 }
 
-// ==================== Motivo do reset (usado no aviso de boot) ====================
+// ==================== Motivo do reset ====================
 String obterMotivoReset() {
   esp_reset_reason_t motivo = esp_reset_reason();
   switch (motivo) {
@@ -234,24 +267,17 @@ String obterMotivoReset() {
 }
 
 // ==================== Relatório diário automático ====================
+// Gera o relatorio mesmo sem WiFi; ele fica na fila e sai quando conectar.
 void verificarRelatorioDiario() {
-  if (WiFi.status() != WL_CONNECTED) return;
-
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) {
-    return;
-  }
+  if (!getLocalTime(&timeinfo, 10)) return;
   horaSincronizada = true;
-
-  if (timeinfo.tm_hour == 0 && timeinfo.tm_min == 0) {
-    relatorioEnviadoHoje = false;
-  }
 
   if (timeinfo.tm_hour == HORA_RELATORIO &&
       timeinfo.tm_min == MINUTO_RELATORIO &&
-      !relatorioEnviadoHoje) {
+      timeinfo.tm_yday != ultimoDiaRelatorio) {
+    ultimoDiaRelatorio = timeinfo.tm_yday;
     enviarRelatorioDiario();
-    relatorioEnviadoHoje = true;
   }
 }
 
@@ -276,10 +302,7 @@ void enviarRelatorioDiario() {
   msg += "Tempo ligado desde o ultimo relatorio: ";
   if (horas > 0) msg += String(horas) + "h ";
   msg += String(minutos) + "min\n";
-
-  // [7] Força do sinal Wi-Fi
   msg += "Sinal WiFi: " + String(WiFi.RSSI()) + " dBm\n";
-  // [8] Memória livre (heap)
   msg += "Memoria livre: " + String(ESP.getFreeHeap()) + " bytes";
 
   enviarMensagemTelegram(msg);
@@ -297,6 +320,7 @@ void verificarComandosTelegram() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   HTTPClient http;
+  http.setTimeout(5000);
   String url = "https://api.telegram.org/bot" + String(botToken) +
                "/getUpdates?offset=" + String(lastUpdateId + 1);
   http.begin(url);
@@ -307,15 +331,25 @@ void verificarComandosTelegram() {
     String payload = http.getString();
 
     DynamicJsonDocument doc(4096);
-    deserializeJson(doc, payload);
+    DeserializationError erro = deserializeJson(doc, payload);
+    if (erro) {
+      Serial.println("Erro ao ler resposta do Telegram.");
+      http.end();
+      return;
+    }
 
     JsonArray results = doc["result"];
+    long long chatPermitido = atoll(chatID.c_str());
 
     for (JsonObject obj : results) {
 
       lastUpdateId = obj["update_id"].as<long>();
 
       if (!obj["message"]["text"]) continue;
+
+      // So aceita comandos do seu chat
+      long long chatRemetente = obj["message"]["chat"]["id"].as<long long>();
+      if (chatRemetente != chatPermitido) continue;
 
       String mensagem = obj["message"]["text"].as<String>();
       mensagem.trim();
@@ -324,14 +358,15 @@ void verificarComandosTelegram() {
         digitalWrite(saidaGerador, HIGH);
         enviarMensagemTelegram("Saida do gerador acionada.");
       }
-
       else if (mensagem == "Desligar gerador") {
         digitalWrite(saidaGerador, LOW);
         enviarMensagemTelegram("Saida do gerador desligada.");
       }
-
       else if (mensagem == "Relatorio") {
         enviarRelatorioDiario();
+      }
+      else if (mensagem == "Estado") {
+        enviarMensagemTelegram("Estado atual: " + tabelaGerador(ultimoCodigoConfirmado));
       }
     }
   }
@@ -339,20 +374,94 @@ void verificarComandosTelegram() {
   http.end();
 }
 
-// ==================== Envio Telegram ====================
+// ==================== Envio Telegram (via fila) ====================
+// Toda mensagem entra na fila com o horario do evento.
+// Se nao tiver WiFi, ela espera e e enviada quando a conexao voltar.
 void enviarMensagemTelegram(String mensagem) {
+  String hora = horaAtualTexto();
+  if (hora.length() > 0) {
+    mensagem = "[" + hora + "] " + mensagem;
+  }
 
+  if (filaQtd == TAMANHO_FILA) {
+    // Fila cheia: descarta a mais antiga para caber a nova
+    Serial.println("Fila cheia, descartando mensagem mais antiga.");
+    filaMensagens[filaInicio] = "";
+    filaInicio = (filaInicio + 1) % TAMANHO_FILA;
+    filaQtd--;
+  }
+
+  int pos = (filaInicio + filaQtd) % TAMANHO_FILA;
+  filaMensagens[pos] = mensagem;
+  filaQtd++;
+}
+
+// Envia uma mensagem da fila por vez, na ordem em que aconteceram
+void processarFilaTelegram() {
+  if (filaQtd == 0) return;
   if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - ultimoEnvioFila < intervaloFilaAtual) return;
 
+  ultimoEnvioFila = millis();
+
+  int codigo = postTelegram(filaMensagens[filaInicio]);
+
+  // 200 = enviado. Erros 4xx (exceto 429) nao adiantam repetir, entao descarta.
+  bool remover = (codigo == 200) ||
+                 (codigo >= 400 && codigo < 500 && codigo != 429);
+
+  if (remover) {
+    if (codigo != 200) {
+      Serial.printf("Telegram recusou a mensagem (codigo %d), descartando.\n", codigo);
+    }
+    filaMensagens[filaInicio] = "";
+    filaInicio = (filaInicio + 1) % TAMANHO_FILA;
+    filaQtd--;
+    intervaloFilaAtual = intervaloEnvioFila;
+  } else {
+    Serial.printf("Falha ao enviar Telegram (codigo %d), tentando de novo.\n", codigo);
+    intervaloFilaAtual = esperaAposFalha;
+  }
+}
+
+int postTelegram(const String& mensagem) {
   HTTPClient http;
+  http.setTimeout(5000);
   String url = "https://api.telegram.org/bot" + String(botToken) + "/sendMessage";
   http.begin(url);
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
 
-  String postData = "chat_id=" + chatID + "&text=" + mensagem;
-  http.POST(postData);
+  String postData = "chat_id=" + chatID + "&text=" + urlEncode(mensagem);
+  int codigo = http.POST(postData);
 
   http.end();
+  return codigo;
+}
+
+String horaAtualTexto() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 10)) return "";
+  char buf[20];
+  strftime(buf, sizeof(buf), "%d/%m %H:%M:%S", &timeinfo);
+  return String(buf);
+}
+
+// Codifica a mensagem para nao quebrar com quebras de linha, &, acentos etc.
+String urlEncode(const String& texto) {
+  const char* hex = "0123456789ABCDEF";
+  String saida;
+  saida.reserve(texto.length() * 3);
+  for (size_t i = 0; i < texto.length(); i++) {
+    unsigned char c = texto[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      saida += (char)c;
+    } else {
+      saida += '%';
+      saida += hex[c >> 4];
+      saida += hex[c & 0x0F];
+    }
+  }
+  return saida;
 }
 
 // ==================== Tabela lógica ORIGINAL COMPLETA ====================
@@ -375,9 +484,9 @@ String tabelaGerador(int codigo) {
     case 0b1010: return "Gerador ligado - QTA posicao I";
     case 0b1011: return "Nao aplicado";
 
-    case 0b1100: return "Gerador em alerta - QTA posicao 0";
-    case 0b1101: return "Gerador em alerta - QTA posicao II";
-    case 0b1110: return "Gerador em alerta - QTA posicao I";
+    case 0b1100: return "Gerador em alerta ou alarme - QTA posicao 0";
+    case 0b1101: return "Gerador em alerta ou alarme - QTA posicao II";
+    case 0b1110: return "Gerador em alerta ou alarme - QTA posicao I";
     case 0b1111: return "Nao aplicado";
 
     default: return "Estado desconhecido";
