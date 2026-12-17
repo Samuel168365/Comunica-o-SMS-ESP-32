@@ -35,7 +35,8 @@ unsigned long tempoMudanca = 0;
 const unsigned long tempoEstabilizacao = 300;
 
 bool geradorLigado = false;
-unsigned long tempoInicio = 0;
+unsigned long tempoInicio = 0;          // quando o gerador ligou (aviso "ficou ligado por")
+unsigned long tempoInicioContagem = 0;  // inicio da contagem para o relatorio diario
 
 // So avisa "Gerador ficou ligado por..." se o tempo for pelo menos isso.
 // Tempos menores aparecem so no Serial, mas continuam somando no relatorio.
@@ -81,6 +82,26 @@ bool horaSincronizada = false;
 
 unsigned long tempoLigadoAcumuladoMs = 0;
 
+// ==================== Relatório mensal (dia 18, 08:00) ====================
+// Com carga  = gerador ligado e QTA na posicao II
+// Sem carga  = gerador ligado e QTA na posicao I
+// Os totais ficam na flash, entao sobrevivem a reinicios durante o mes.
+const int DIA_RELATORIO_MENSAL = 18;
+int ultimoMesRelatorio = -1;            // carregado da flash no setup
+
+unsigned long tempoComCargaS = 0;       // segundos (flash "comCarga")
+unsigned long tempoSemCargaS = 0;       // segundos (flash "semCarga")
+
+const int MODO_NENHUM = 0;
+const int MODO_COM_CARGA = 1;
+const int MODO_SEM_CARGA = 2;
+int modoCargaAtual = MODO_NENHUM;
+unsigned long inicioModoCarga = 0;
+
+// Enquanto o gerador funciona, grava os totais na flash periodicamente
+unsigned long ultimoSalvamentoCarga = 0;
+const unsigned long intervaloSalvarCargaMs = 5UL * 60000UL;   // 5 min
+
 // ==================== Reconexão automática de Wi-Fi (anti-spam) ====================
 unsigned long ultimaTentativaReconexao = 0;
 const unsigned long intervaloReconexaoWifi = 30000;          // reconnect suave a cada 30s
@@ -90,27 +111,39 @@ unsigned long ultimoReinicioWifi = 0;
 bool wifiEstavaFora = false;
 unsigned long inicioQuedaWifi = 0;
 
-// So avisa no Telegram se a queda durar pelo menos isso.
-const unsigned long limiarQuedaWifiMs = 120000;  // 2 minutos
-int quedasWifiDesdeRelatorio = 0;
+// So avisa "Perda de conexão" se ficar sem conexao por pelo menos isso.
+const unsigned long limiarQuedaWifiMs = 4UL * 60000UL;  // 4 minutos
+bool avisoQuedaEnviado = false;
+String horaQuedaWifi = "";   // horario em que a conexao caiu
+int msgsDuranteQueda = 0;    // mensagens enfileiradas desde a queda (antes do aviso)
 
 // ==================== Ressincronização periódica do NTP ====================
 unsigned long ultimoResyncNTP = 0;
 const unsigned long intervaloResyncNTP = 6UL * 60UL * 60UL * 1000UL;
 
 // ==================== Protótipos ====================
-void enviarMensagemTelegram(String mensagem);
+void enviarMensagemTelegram(const String& texto);
+void enfileirarMensagem(const String& mensagem, int antesDasUltimas);
 int postTelegram(const String& mensagem);
 void processarFilaTelegram();
 String horaAtualTexto();
 String urlEncode(const String& texto);
 String tabelaGerador(int codigo);
 String obterMotivoReset();
+String formatarDuracao(unsigned long segundos);
+void marcarInicioQueda();
 void verificarConexaoWifi();
 void verificarComandosTelegram();
 void verificarRelatorioDiario();
+void verificarRelatorioMensal();
 void verificarResyncNTP();
-void enviarRelatorioDiario();
+void enviarRelatorioDiario(bool zerarContadores);
+void enviarRelatorioMensal();
+int modoCarga(int codigo);
+void acumularTempoCarga();
+void salvarTempoCarga();
+void mudarModoCarga(int novoModo);
+void verificarSalvamentoTempoCarga();
 void iniciarWatchdog();
 
 // ==================== Watchdog (compativel com core 2.x e 3.x) ====================
@@ -135,7 +168,10 @@ void setup() {
   // Carrega dados guardados na flash
   prefs.begin("gerador", false);
   ultimoDiaRelatorio = prefs.getInt("diaRel", -1);
+  ultimoMesRelatorio = prefs.getInt("mesRel", -1);
   lastUpdateId = prefs.getLong("updId", 0);
+  tempoComCargaS = prefs.getULong("comCarga", 0);
+  tempoSemCargaS = prefs.getULong("semCarga", 0);
 
   pinMode(entrada1, INPUT_PULLUP);
   pinMode(entrada2, INPUT_PULLUP);
@@ -183,14 +219,14 @@ void setup() {
     }
   } else {
     Serial.println("\nSem WiFi no boot. Mensagens ficam na fila ate conectar.");
-    wifiEstavaFora = true;
-    inicioQuedaWifi = millis();
-    ultimaTentativaReconexao = millis();
-    ultimoReinicioWifi = millis();
+    marcarInicioQueda();
   }
   ultimoResyncNTP = millis();
+  inicioModoCarga = millis();
 
   enviarMensagemTelegram("Sistema reiniciado.\nMotivo: " + obterMotivoReset());
+  // O aviso de perda de conexao (se houver) fica depois da mensagem de reinicio
+  msgsDuranteQueda = 0;
 
   // Watchdog so depois do setup (a conexao inicial pode demorar)
   iniciarWatchdog();
@@ -206,6 +242,8 @@ void loop() {
   verificarComandosTelegram();
   esp_task_wdt_reset();
   verificarRelatorioDiario();
+  verificarRelatorioMensal();
+  verificarSalvamentoTempoCarga();
   verificarResyncNTP();
 
   // ==================== Leitura das entradas ====================
@@ -227,18 +265,22 @@ void loop() {
       String estado = tabelaGerador(codigoAtual);
       Serial.println(estado);
 
+      // ==================== Tempo com carga / sem carga (relatorio mensal) ====================
+      mudarModoCarga(modoCarga(codigoAtual));
+
       // ==================== Log tempo ligado ====================
       if (e1 == 1 && !geradorLigado) {
         geradorLigado = true;
         tempoInicio = millis();
+        tempoInicioContagem = millis();
       }
       else if (e1 == 0 && geradorLigado) {
         geradorLigado = false;
 
         unsigned long tempoLigadoMs = millis() - tempoInicio;
 
-        // Sempre soma no acumulado do relatorio diario
-        tempoLigadoAcumuladoMs += tempoLigadoMs;
+        // Soma no acumulado do relatorio diario (so a parte desde o ultimo relatorio)
+        tempoLigadoAcumuladoMs += millis() - tempoInicioContagem;
 
         // So avisa no Telegram se ficou ligado por tempo suficiente
         if (tempoLigadoMs >= tempoMinimoAvisoLigadoMs) {
@@ -265,37 +307,53 @@ void loop() {
 }
 
 // ==================== Reconexão automática de Wi-Fi (anti-spam) ====================
+void marcarInicioQueda() {
+  wifiEstavaFora = true;
+  inicioQuedaWifi = millis();
+  ultimaTentativaReconexao = millis();
+  ultimoReinicioWifi = millis();
+  horaQuedaWifi = horaAtualTexto();
+  avisoQuedaEnviado = false;
+  msgsDuranteQueda = 0;
+}
+
 void verificarConexaoWifi() {
   if (WiFi.status() == WL_CONNECTED) {
     if (wifiEstavaFora) {
       wifiEstavaFora = false;
-      quedasWifiDesdeRelatorio++;
 
-      unsigned long duracaoMs = millis() - inicioQuedaWifi;
-      unsigned long segundosFora = duracaoMs / 1000;
-      Serial.printf("WiFi reconectado apos %lu s.\n", segundosFora);
+      unsigned long segundosFora = (millis() - inicioQuedaWifi) / 1000;
+      Serial.printf("Conexao restabelecida apos %lu s.\n", segundosFora);
 
-      if (duracaoMs >= limiarQuedaWifiMs) {
-        unsigned long min = segundosFora / 60;
-        unsigned long seg = segundosFora % 60;
-        enviarMensagemTelegram("WiFi reconectado (ficou " + String(min) + " min " +
-                               String(seg) + " s sem conexao).");
+      // So avisa o retorno se a perda de conexao foi avisada
+      if (avisoQuedaEnviado) {
+        enviarMensagemTelegram("Retorno da conexão");
 
         if (ultimoCodigoConfirmado >= 0) {
-          enviarMensagemTelegram("Estado atual: " + tabelaGerador(ultimoCodigoConfirmado));
+          enviarMensagemTelegram(tabelaGerador(ultimoCodigoConfirmado));
         }
       }
+      avisoQuedaEnviado = false;
     }
     return;
   }
 
   // Sem WiFi
   if (!wifiEstavaFora) {
-    wifiEstavaFora = true;
-    inicioQuedaWifi = millis();
-    ultimaTentativaReconexao = millis();
-    ultimoReinicioWifi = millis();
-    Serial.println("WiFi caiu (so avisa no Telegram se passar de 2 min).");
+    marcarInicioQueda();
+    Serial.println("Perda de conexao (so avisa no Telegram se passar de 4 min).");
+  }
+
+  // Passou de 4 min sem conexao: coloca o aviso na fila com o horario da queda,
+  // antes das mensagens que aconteceram durante a queda (mantem a ordem cronologica).
+  if (!avisoQuedaEnviado && millis() - inicioQuedaWifi >= limiarQuedaWifiMs) {
+    avisoQuedaEnviado = true;
+    String aviso = "Perda de conexão";
+    if (horaQuedaWifi.length() > 0) {
+      aviso = "[" + horaQuedaWifi + "] " + aviso;
+    }
+    enfileirarMensagem(aviso, msgsDuranteQueda);
+    Serial.println("Sem conexao ha 4 min: aviso de perda de conexao colocado na fila.");
   }
 
   // Reinicio completo so do WiFi (NAO reinicia o ESP32, a fila e preservada)
@@ -356,6 +414,20 @@ String obterMotivoReset() {
   }
 }
 
+// ==================== Formatação de tempo ====================
+// Ex.: 18min | 2h 05min
+String formatarDuracao(unsigned long segundos) {
+  unsigned long totalMinutos = segundos / 60;
+  unsigned long horas = totalMinutos / 60;
+  unsigned long minutos = totalMinutos % 60;
+
+  if (horas == 0) return String(minutos) + "min";
+
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%luh %02lumin", horas, minutos);
+  return String(buf);
+}
+
 // ==================== Relatório diário automático ====================
 // O dia do ultimo relatorio fica salvo na flash e e gravado ANTES de enviar,
 // entao nem um reinicio as 08:00 consegue gerar relatorio duplicado.
@@ -371,44 +443,102 @@ void verificarRelatorioDiario() {
       diaAtual != ultimoDiaRelatorio) {
     ultimoDiaRelatorio = diaAtual;
     prefs.putInt("diaRel", diaAtual);
-    enviarRelatorioDiario();
+    enviarRelatorioDiario(true);
   }
 }
 
-void enviarRelatorioDiario() {
-  String estadoAtual = tabelaGerador(ultimoCodigoConfirmado);
-
+// Ex.: "Gerador desligado - QTA posição I. Tempo de Gerador ligado nas últimas 24h: 18min. Sinal WiFi -67dBm."
+void enviarRelatorioDiario(bool zerarContadores) {
   unsigned long tempoTotalMs = tempoLigadoAcumuladoMs;
   if (geradorLigado) {
-    tempoTotalMs += millis() - tempoInicio;
+    tempoTotalMs += millis() - tempoInicioContagem;
   }
 
-  unsigned long totalMinutos = tempoTotalMs / 60000;
-  unsigned long horas = totalMinutos / 60;
-  unsigned long minutos = totalMinutos % 60;
-
-  char horarioFormatado[6];
-  snprintf(horarioFormatado, sizeof(horarioFormatado), "%02d:%02d", HORA_RELATORIO, MINUTO_RELATORIO);
-
-  int rssi = WiFi.RSSI();
-
-  String msg = "Relatorio diario (" + String(horarioFormatado) + ")\n";
-  msg += "Sistema online e funcionando.\n";
-  msg += "Estado atual: " + estadoAtual + "\n";
-  msg += "Tempo ligado desde o ultimo relatorio: ";
-  if (horas > 0) msg += String(horas) + "h ";
-  msg += String(minutos) + "min\n";
-  msg += "Sinal WiFi: " + String(rssi) + " dBm";
-  if (rssi < -80) msg += " (FRACO - melhore o sinal)";
-  msg += "\n";
-  msg += "Quedas de WiFi desde o ultimo relatorio: " + String(quedasWifiDesdeRelatorio) + "\n";
-  msg += "Memoria livre: " + String(ESP.getFreeHeap()) + " bytes";
+  String msg = tabelaGerador(ultimoCodigoConfirmado) + ". ";
+  msg += "Tempo de Gerador ligado nas últimas 24h: " + formatarDuracao(tempoTotalMs / 1000) + ". ";
+  msg += "Sinal WiFi " + String(WiFi.RSSI()) + "dBm.";
 
   enviarMensagemTelegram(msg);
 
-  tempoLigadoAcumuladoMs = 0;
-  quedasWifiDesdeRelatorio = 0;
-  if (geradorLigado) tempoInicio = millis();
+  if (zerarContadores) {
+    tempoLigadoAcumuladoMs = 0;
+    if (geradorLigado) tempoInicioContagem = millis();
+  }
+}
+
+// ==================== Relatório mensal automático (dia 18) ====================
+// Dispara no dia 18 a partir das 08:00 (se o ESP32 estiver sem hora as 08:00,
+// envia assim que conseguir, ainda no dia 18). O mes do ultimo relatorio
+// fica salvo na flash para nao duplicar.
+void verificarRelatorioMensal() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 10)) return;
+
+  if (timeinfo.tm_mday != DIA_RELATORIO_MENSAL) return;
+  if (timeinfo.tm_hour * 60 + timeinfo.tm_min < HORA_RELATORIO * 60 + MINUTO_RELATORIO) return;
+
+  int mesAtual = (timeinfo.tm_year + 1900) * 100 + (timeinfo.tm_mon + 1);
+  if (mesAtual == ultimoMesRelatorio) return;
+
+  ultimoMesRelatorio = mesAtual;
+  prefs.putInt("mesRel", mesAtual);
+  enviarRelatorioMensal();
+}
+
+void enviarRelatorioMensal() {
+  acumularTempoCarga();
+
+  String msg = "Desde o dia 19 do mês passado, o grupo-gerador funcionou " +
+               formatarDuracao(tempoComCargaS) + " com carga e " +
+               formatarDuracao(tempoSemCargaS) + " sem carga.";
+  enviarMensagemTelegram(msg);
+
+  tempoComCargaS = 0;
+  tempoSemCargaS = 0;
+  salvarTempoCarga();
+}
+
+// ==================== Contagem de tempo com carga / sem carga ====================
+// Bits: entrada1 (ligado) entrada2 (alerta) entrada3 entrada4 (posicao do QTA)
+int modoCarga(int codigo) {
+  if (codigo < 0) return MODO_NENHUM;
+  if (!(codigo & 0b1000)) return MODO_NENHUM;   // gerador desligado
+
+  int qta = codigo & 0b0011;
+  if (qta == 0b01) return MODO_COM_CARGA;       // QTA posicao II
+  if (qta == 0b10) return MODO_SEM_CARGA;       // QTA posicao I
+  return MODO_NENHUM;                           // posicao 0 ou nao aplicado
+}
+
+// Soma o tempo decorrido no modo atual (em segundos inteiros, guardando o resto)
+void acumularTempoCarga() {
+  unsigned long segundos = (millis() - inicioModoCarga) / 1000;
+  if (modoCargaAtual == MODO_COM_CARGA) tempoComCargaS += segundos;
+  else if (modoCargaAtual == MODO_SEM_CARGA) tempoSemCargaS += segundos;
+  inicioModoCarga += segundos * 1000;
+}
+
+void salvarTempoCarga() {
+  prefs.putULong("comCarga", tempoComCargaS);
+  prefs.putULong("semCarga", tempoSemCargaS);
+  ultimoSalvamentoCarga = millis();
+}
+
+void mudarModoCarga(int novoModo) {
+  acumularTempoCarga();
+  bool estavaContando = (modoCargaAtual != MODO_NENHUM);
+  modoCargaAtual = novoModo;
+  inicioModoCarga = millis();
+  if (estavaContando) salvarTempoCarga();
+}
+
+// Enquanto o gerador funciona com/sem carga, grava na flash a cada 5 min
+// (em caso de queda de energia, perde no maximo esse intervalo).
+void verificarSalvamentoTempoCarga() {
+  if (modoCargaAtual == MODO_NENHUM) return;
+  if (millis() - ultimoSalvamentoCarga < intervaloSalvarCargaMs) return;
+  acumularTempoCarga();
+  salvarTempoCarga();
 }
 
 // ==================== Verificação comandos Telegram ====================
@@ -473,10 +603,10 @@ void verificarComandosTelegram() {
         enviarMensagemTelegram("Saida do gerador desligada.");
       }
       else if (mensagem == "Relatorio") {
-        enviarRelatorioDiario();
+        enviarRelatorioDiario(false);   // consulta manual nao zera a contagem do dia
       }
       else if (mensagem == "Estado") {
-        enviarMensagemTelegram("Estado atual: " + tabelaGerador(ultimoCodigoConfirmado));
+        enviarMensagemTelegram(tabelaGerador(ultimoCodigoConfirmado));
       }
     }
 
@@ -492,21 +622,33 @@ void verificarComandosTelegram() {
 // ==================== Envio Telegram (via fila) ====================
 // Toda mensagem entra na fila com o horario do evento.
 // Se nao tiver WiFi, ela espera e e enviada quando a conexao voltar.
-void enviarMensagemTelegram(String mensagem) {
+void enviarMensagemTelegram(const String& texto) {
   // Anti-duplicata: mesma mensagem em menos de 10 s e ignorada
-  if (mensagem == ultimoCorpoEnfileirado &&
+  if (texto == ultimoCorpoEnfileirado &&
       (millis() - ultimoEnfileiradoMs) < janelaDuplicataMs) {
     Serial.println("Mensagem duplicada ignorada.");
     return;
   }
-  ultimoCorpoEnfileirado = mensagem;
+  ultimoCorpoEnfileirado = texto;
   ultimoEnfileiradoMs = millis();
 
+  String mensagem = texto;
   String hora = horaAtualTexto();
   if (hora.length() > 0) {
     mensagem = "[" + hora + "] " + mensagem;
   }
 
+  enfileirarMensagem(mensagem, 0);
+
+  // Conta o que aconteceu durante a queda, para o aviso de perda entrar antes
+  if (wifiEstavaFora && !avisoQuedaEnviado) {
+    msgsDuranteQueda++;
+  }
+}
+
+// Coloca a mensagem na fila. 'antesDasUltimas' = quantas mensagens do fim
+// devem ficar DEPOIS dela (0 = vai para o fim da fila, como normal).
+void enfileirarMensagem(const String& mensagem, int antesDasUltimas) {
   if (filaQtd == TAMANHO_FILA) {
     Serial.println("Fila cheia, descartando mensagem mais antiga.");
     filaMensagens[filaInicio] = "";
@@ -515,9 +657,21 @@ void enviarMensagemTelegram(String mensagem) {
     tentativasAmbiguas = 0;
   }
 
-  int pos = (filaInicio + filaQtd) % TAMANHO_FILA;
+  if (antesDasUltimas < 0) antesDasUltimas = 0;
+  if (antesDasUltimas > filaQtd) antesDasUltimas = filaQtd;
+
+  // Empurra as ultimas mensagens uma posicao para abrir espaco
+  for (int i = filaQtd; i > filaQtd - antesDasUltimas; i--) {
+    filaMensagens[(filaInicio + i) % TAMANHO_FILA] =
+      filaMensagens[(filaInicio + i - 1) % TAMANHO_FILA];
+  }
+
+  int pos = (filaInicio + filaQtd - antesDasUltimas) % TAMANHO_FILA;
   filaMensagens[pos] = mensagem;
   filaQtd++;
+
+  // Se virou a primeira da fila, as tentativas anteriores nao valem para ela
+  if (pos == filaInicio) tentativasAmbiguas = 0;
 }
 
 // Envia uma mensagem da fila por vez, na ordem em que aconteceram
@@ -603,25 +757,25 @@ String tabelaGerador(int codigo) {
 
   switch (codigo) {
 
-    case 0b0000: return "Gerador desligado - QTA posicao 0";
-    case 0b0001: return "Gerador desligado - QTA posicao II";
-    case 0b0010: return "Gerador desligado - QTA posicao I";
-    case 0b0011: return "Nao aplicado";
+    case 0b0000: return "Gerador desligado - QTA posição 0";
+    case 0b0001: return "Gerador desligado - QTA posição II";
+    case 0b0010: return "Gerador desligado - QTA posição I";
+    case 0b0011: return "Não aplicado";
 
-    case 0b0100: return "Gerador desligado, em alerta ou alarme - QTA posicao 0";
-    case 0b0101: return "Gerador desligado, em alerta ou alarme - QTA posicao II";
-    case 0b0110: return "Gerador desligado, em alerta ou alarme - QTA posicao I";
-    case 0b0111: return "Nao aplicado";
+    case 0b0100: return "Gerador desligado, em alerta ou alarme - QTA posição 0";
+    case 0b0101: return "Gerador desligado, em alerta ou alarme - QTA posição II";
+    case 0b0110: return "Gerador desligado, em alerta ou alarme - QTA posição I";
+    case 0b0111: return "Não aplicado";
 
-    case 0b1000: return "Gerador ligado - QTA posicao 0";
-    case 0b1001: return "Gerador ligado - QTA posicao II";
-    case 0b1010: return "Gerador ligado - QTA posicao I";
-    case 0b1011: return "Nao aplicado";
+    case 0b1000: return "Gerador ligado - QTA posição 0";
+    case 0b1001: return "Gerador ligado - QTA posição II";
+    case 0b1010: return "Gerador ligado - QTA posição I";
+    case 0b1011: return "Não aplicado";
 
-    case 0b1100: return "Gerador ligado, em alerta - QTA posicao 0";
-    case 0b1101: return "Gerador ligado, em alerta - QTA posicao II";
-    case 0b1110: return "Gerador ligado, em alerta - QTA posicao I";
-    case 0b1111: return "Nao aplicado";
+    case 0b1100: return "Gerador ligado, em alerta - QTA posição 0";
+    case 0b1101: return "Gerador ligado, em alerta - QTA posição II";
+    case 0b1110: return "Gerador ligado, em alerta - QTA posição I";
+    case 0b1111: return "Não aplicado";
 
     default: return "Estado desconhecido";
   }
